@@ -3,17 +3,18 @@
 set -euo pipefail
 
 APP="gsh"
-VERSION="2.0.0"
+VERSION="2.1.0"
 
 SSH_DIR="$HOME/.ssh"
 SSH_CONFIG="$SSH_DIR/config"
 GSH_ENV_FILE="$SSH_DIR/.gsh.env"
 UNDO_DIR="$SSH_DIR/.gsh-undo"
 UNDO_KEEP=20
+SAVED_FILE="$SSH_DIR/.gsh-commands" # name<TAB>target<TAB>command
 BIN_DIR="$HOME/bin"
 GSH_URL="${GSH_URL:-https://raw.githubusercontent.com/s7net/GlyNet-Shell/refs/heads/main/gsh}"
 
-COMMANDS="add update rm ls sort undo init run check cp backup restore completion self-update version help"
+COMMANDS="add update rm ls sort undo init run check cp pub key pull tunnel save do forget backup restore completion self-update version help"
 DIRECT_USERS="root ubuntu admin"
 
 mkdir -p "$SSH_DIR" "$BIN_DIR"
@@ -263,6 +264,20 @@ opts_for_direct() {
   fi
 }
 
+# Fill SSH_OPTS and TARGET for an alias, user@address or bare IP (user root).
+opts_for() {
+  TARGET="$1"
+  valid_host "$1"
+  if is_host "$1" || is_host "${1#*@}"; then
+    opts_for_alias "$1"
+  elif [[ "$1" == *@* ]] || is_ip "$1"; then
+    if [[ "$1" != *@* ]]; then TARGET="${DIRECT_USERS%% *}@$1"; fi
+    opts_for_direct
+  else
+    die "No such server: $1"
+  fi
+}
+
 run_ssh() { ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$@"; }
 
 # Non-interactive ssh: never prompts, never reads our stdin.
@@ -275,12 +290,34 @@ changed_host_key() {
     tr -d '\r' | sed -n 's/^.*[Hh]ost key for \(.*\) has changed and you.*$/\1/p' || true
 }
 
+OFFER=() # user, address, port of an unsaved server
+
+# After a successful direct login, offer to save the server.
+offer_save() {
+  local name work id=""
+  [[ ${#OFFER[@]} -eq 3 && "$1" -ne 255 && -t 0 && -t 1 ]] || return 0
+  if dump_servers | awk -F '\037' -v u="${OFFER[0]}" -v h="${OFFER[1]}" -v p="${OFFER[2]}" \
+    '$2==h && $3==u && $4==p {f=1} END {exit !f}'; then return 0; fi
+  echo
+  while true; do
+    read -r -p "💾 Save ${OFFER[0]}@${OFFER[1]} as (Enter = skip): " name || return 0
+    [[ -n "$name" ]] || return 0
+    if (valid_new_name "$name"); then break; fi
+  done
+  id="$(expand_tilde "$DEFAULT_IDENTITY")"
+  [[ -f "$id" ]] || id=""
+  work="$(work_copy)"
+  write_block "$name" "${OFFER[1]}" "${OFFER[0]}" "${OFFER[2]}" "$id" "" "" >> "$work"
+  commit_config "$work"
+  echo "✅ Saved. Next time: $APP $name"
+}
+
 # ssh_session <target> [ssh args / command...]
 ssh_session() {
   local target="$1" rc=0 bad
   run_ssh "$@" || rc=$?
   # 255 is ssh's own failure; anything else is the remote command's exit code.
-  [[ $rc -eq 255 ]] || exit "$rc"
+  if [[ $rc -ne 255 ]]; then offer_save "$rc"; exit "$rc"; fi
 
   bad="$(changed_host_key "$target")"
   [[ -n "$bad" ]] || exit 255
@@ -292,6 +329,7 @@ ssh_session() {
   ssh-keygen -R "$bad" >/dev/null 2>&1 || die "Could not remove the old key of $bad"
   rc=0
   run_ssh "$@" || rc=$?
+  offer_save "$rc"
   exit "$rc"
 }
 
@@ -302,19 +340,24 @@ connect_alias() {
 
 # connect_direct [user@]address [-p port] [command...]
 connect_direct() {
-  local target="$1" user out rc
+  local target="$1" user out rc port=22
   shift
   opts_for_direct
   if [[ "${1:-}" == "-p" ]]; then
     valid_port "${2:-}"
-    SSH_OPTS+=(-p "$2")
+    port="$2"
+    SSH_OPTS+=(-p "$port")
     shift 2
   fi
-  if [[ "$target" == *@* ]]; then ssh_session "$target" "$@"; fi
+  if [[ "$target" == *@* ]]; then
+    if [[ $# -eq 0 ]]; then OFFER=("${target%@*}" "${target##*@}" "$port"); fi
+    ssh_session "$target" "$@"
+  fi
 
   for user in $DIRECT_USERS; do
     echo "🔑 Trying $user@$target ..." >&2
     rc=0
+    if [[ $# -eq 0 ]]; then OFFER=("$user" "$target" "$port"); fi
     out="$(batch_ssh "$user@$target" "exit 0" 2>&1)" || rc=$?
     # Cloud images accept root's key only to print "log in as ubuntu" and exit non-zero.
     if [[ $rc -eq 0 ]]; then ssh_session "$user@$target" "$@"; fi
@@ -324,6 +367,7 @@ connect_direct() {
     fi
   done
   user="${DIRECT_USERS%% *}"
+  if [[ $# -eq 0 ]]; then OFFER=("$user" "$target" "$port"); fi
   echo "No user accepted the key. Trying $user with a password." >&2
   ssh_session "$user@$target" "$@"
 }
@@ -377,12 +421,32 @@ cmd_init() {
   echo "✅ Saved: $GSH_ENV_FILE"
 }
 
+valid_new_name() {
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Invalid name: '$1' (use letters, digits, . _ -)"
+  case " $COMMANDS " in *" $1 "*) die "'$1' is a gsh command. Pick another name." ;; esac
+  if is_host "$1"; then die "'$1' already exists. Use: $APP update $1"; fi
+}
+
+# write_block <name> <host> <user> <port> <identity> <jump> <tags>   (last three may be empty)
+write_block() {
+  printf '\nHost %s\n  HostName %s\n' "$1" "$2"
+  if [[ -n "$3" ]]; then echo "  User $3"; fi
+  echo "  Port $4"
+  if [[ -n "$5" ]]; then echo "  IdentityFile $(quote_path "$5")"; fi
+  if [[ -n "$6" ]]; then echo "  ProxyJump $6"; fi
+  if [[ -n "$7" ]]; then echo "  #gsh-tags: $(clean_tags "$7")"; fi
+  cat <<EOF
+  PreferredAuthentications publickey,password
+  ServerAliveInterval 30
+  ServerAliveCountMax 3
+  StrictHostKeyChecking accept-new
+EOF
+}
+
 cmd_add() {
   local name="${1:-}" host port user identity jump tags work
   [[ -n "$name" ]] || name="$(prompt "Alias name")"
-  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Invalid name: '$name' (use letters, digits, . _ -)"
-  case " $COMMANDS " in *" $name "*) die "'$name' is a gsh command. Pick another name." ;; esac
-  if is_host "$name"; then die "'$name' already exists. Use: $APP update $name"; fi
+  valid_new_name "$name"
 
   host="$(prompt "IP / Host")"; valid_host "$host"
   port="$(prompt "Port" "22")"; valid_port "$port"
@@ -398,22 +462,12 @@ Generate: ssh-keygen -t ed25519 -f \"$identity\""
   fi
 
   work="$(work_copy)"
-  {
-    printf '\nHost %s\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile %s\n' \
-      "$name" "$host" "$user" "$port" "$(quote_path "$identity")"
-    if [[ -n "$jump" ]]; then echo "  ProxyJump $jump"; fi
-    if [[ -n "$tags" ]]; then echo "  #gsh-tags: $(clean_tags "$tags")"; fi
-    cat <<EOF
-  PreferredAuthentications publickey,password
-  ServerAliveInterval 30
-  ServerAliveCountMax 3
-  StrictHostKeyChecking accept-new
-EOF
-  } >> "$work"
+  write_block "$name" "$host" "$user" "$port" "$identity" "$jump" "$tags" >> "$work"
   commit_config "$work"
   echo "✅ Added $name"
   echo
-  echo "Run on server (as root) after password login:"
+  echo "Install your key (asks for the password once): $APP key $name"
+  echo "Or run on the server as root:"
   echo "curl -fsSL $SETUP_SSH_URL | bash -s -- '$(cat "${identity}.pub")'"
   echo
 }
@@ -523,6 +577,26 @@ cmd_ls() {
   ' "$SSH_CONFIG"
 }
 
+# One line per editable server: name, host, user, port, jump, tags (separated by \037)
+dump_servers() {
+  awk '
+    function val(  v) { v=$0; sub(/^[ \t]*[^ \t=]+[ \t=]+/, "", v); sub(/[ \t\r]+$/, "", v); return v }
+    function flush() { if (name!="") printf "%s\037%s\037%s\037%s\037%s\037%s\n", name, h, u, (p=="" ? 22 : p), j, t; name="" }
+    { split($1, kv, "="); kw=tolower(kv[1]) }
+    kw=="host" || kw=="match" {
+      flush(); h=u=p=j=t=""
+      if (kw=="host" && NF==2 && $2 !~ /[*?!\[]/) name=$2
+      next
+    }
+    kw=="hostname" && h=="" { h=val() }
+    kw=="user" && u=="" { u=val() }
+    kw=="port" && p=="" { p=val() }
+    kw=="proxyjump" && j=="" { j=val() }
+    kw=="#gsh-tags:" && t=="" { t=val() }
+    END { flush() }
+  ' "$SSH_CONFIG"
+}
+
 # Sort neighbouring named hosts. "Host *" and "Match" blocks stay put,
 # because ssh uses the first match and moving them would change settings.
 cmd_sort() {
@@ -555,20 +629,56 @@ cmd_sort() {
   echo "✅ Sorted ~/.ssh/config (revert with: $APP undo)"
 }
 
-# gsh run <@tag|@all|name> <command...>
+# fan_out <function> <hosts> [args...]: call it for 8 hosts at a time, print output in order.
+# Small batches, because sshd on a shared jump server drops connections above ~10 at once.
+# Names of failed hosts end up in FAILED.
+FAILED=""
+fan_out() {
+  local fn="$1" hosts="$2" h dir i=0
+  shift 2
+  dir="$(mktemp -d)"
+  while IFS= read -r h; do
+    i=$((i + 1))
+    { "$fn" "$h" "$@" || echo " $h" > "$dir/fail.$i"; } > "$dir/out.$i" 2>&1 &
+    if (( i % 8 == 0 )); then wait; fan_out_print "$dir" "$((i - 7))" "$i"; fi
+  done <<<"$hosts"
+  wait
+  fan_out_print "$dir" "$((i - i % 8 + 1))" "$i"
+  rm -rf "$dir"
+}
+fan_out_print() {
+  local n
+  for (( n = $2; n <= $3; n++ )); do
+    cat "$1/out.$n"
+    if [[ -e "$1/fail.$n" ]]; then FAILED="$FAILED$(cat "$1/fail.$n")"; fi
+  done
+}
+
+run_one() {
+  local h="$1" rc=0
+  shift
+  echo "── $h"
+  opts_for_alias "$h"
+  batch_ssh "$h" "$@" || rc=$?
+  if [[ $rc -ne 0 ]]; then echo "❌ $h: exit code $rc" >&2; fi
+  return "$rc"
+}
+
+# gsh run [-p] <@tag|@all|name> <command...>
 cmd_run() {
-  local hosts h failed="" rc
-  [[ $# -ge 2 ]] || die "Usage: $APP run <@tag|@all|name> <command>"
+  local hosts h parallel=0
+  if [[ "${1:-}" == "-p" ]]; then parallel=1; shift; fi
+  [[ $# -ge 2 ]] || die "Usage: $APP run [-p] <@tag|@all|name> <command>"
   hosts="$(select_hosts "$1")"
   shift
-  while IFS= read -r h; do
-    echo "── $h"
-    opts_for_alias "$h"
-    rc=0
-    batch_ssh "$h" "$@" || rc=$?
-    if [[ $rc -ne 0 ]]; then echo "❌ $h: exit code $rc" >&2; failed="$failed $h"; fi
-  done <<<"$hosts"
-  [[ -z "$failed" ]] || die "Failed on:$failed"
+  if [[ $parallel -eq 1 ]]; then
+    fan_out run_one "$hosts" "$@"
+  else
+    while IFS= read -r h; do
+      run_one "$h" "$@" || FAILED="$FAILED $h"
+    done <<<"$hosts"
+  fi
+  [[ -z "$FAILED" ]] || die "Failed on:$FAILED"
 }
 
 check_one() {
@@ -578,7 +688,7 @@ check_one() {
   if [[ $rc -ne 255 ]]; then
     echo "✅ $1"
   elif [[ "$out" == *"Permission denied"* ]]; then
-    echo "🔑 $1  reachable, but the key was not accepted"
+    echo "🔑 $1  reachable, but the key was not accepted (fix: $APP key $1)"
   else
     echo "❌ $1  $(tr -d '\r' <<<"$out" | awk 'NF {l=$0} END {print l}')"
     return 1
@@ -586,20 +696,199 @@ check_one() {
 }
 
 cmd_check() {
-  local hosts h dir i=0 bad=0
+  local hosts
   hosts="$(select_hosts "${1:-@all}")"
-  dir="$(mktemp -d)"
-  while IFS= read -r h; do
-    i=$((i + 1))
-    { check_one "$h" || touch "$dir/failed"; } > "$dir/$(printf '%05d' "$i")" &
-    # Small batches: sshd on a shared jump server drops connections above ~10 at once.
-    if (( i % 8 == 0 )); then wait; fi
-  done <<<"$hosts"
-  wait
-  cat "$dir"/[0-9]*
-  if [[ -e "$dir/failed" ]]; then bad=1; fi
-  rm -rf "$dir"
-  return "$bad"
+  fan_out check_one "$hosts"
+  [[ -z "$FAILED" ]]
+}
+
+# ---------- saved commands ----------
+
+saved_get() { NAME="$1" awk -F '\t' '$1==ENVIRON["NAME"] {print $2 "\t" $3}' "$SAVED_FILE" 2>/dev/null || true; }
+
+# Rewrite the file without <name>, adding the optional new line.
+saved_put() {
+  local tmp
+  tmp="$(mktemp "$SSH_DIR/.gsh-tmp.XXXXXX")"
+  if [[ -f "$SAVED_FILE" ]]; then NAME="$1" awk -F '\t' '$1!=ENVIRON["NAME"]' "$SAVED_FILE" > "$tmp"; fi
+  if [[ -n "${2:-}" ]]; then printf '%s\n' "$2" >> "$tmp"; fi
+  mv "$tmp" "$SAVED_FILE"
+}
+
+cmd_save() {
+  local name="${1:-}" target="${2:-}" command
+  [[ $# -ge 3 ]] || die "Usage: $APP save <name> <server|@tag> <command>"
+  shift 2
+  command="$*"
+  [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || die "Invalid name: '$name' (use letters, digits, . _ -)"
+  [[ "$command" != *$'\n'* && "$command" != *$'\t'* ]] || die "The command must be one line without tabs."
+  select_hosts "$target" >/dev/null
+  if [[ -n "$(saved_get "$name")" ]]; then
+    confirm_yn "'$name' is already saved. Replace it?" || die "Not changed."
+  fi
+  saved_put "$name" "$name"$'\t'"$target"$'\t'"$command"
+  echo "✅ Saved. Run it with: $APP do $name"
+}
+
+# gsh do [name] [extra args...]
+cmd_do() {
+  local line target command arg
+  if [[ $# -eq 0 ]]; then
+    [[ -s "$SAVED_FILE" ]] || die "No saved commands. Add one: $APP save <name> <server|@tag> <command>"
+    awk -F '\t' '{printf "%s  (%s)\n    %s\n", $1, $2, $3}' "$SAVED_FILE"
+    return 0
+  fi
+  line="$(saved_get "$1")"
+  [[ -n "$line" ]] || die "No saved command: $1   (list: $APP do)"
+  shift
+  target="${line%%$'\t'*}"
+  command="${line#*$'\t'}"
+  for arg in "$@"; do command="$command $(printf '%q' "$arg")"; done
+  select_hosts "$target" >/dev/null
+  if [[ "$target" == @* ]]; then cmd_run "$target" "$command"; return; fi
+  # With a terminal, prompts work and Ctrl-C also stops the remote command.
+  if [[ -t 0 && -t 1 ]]; then connect_alias "$target" -t "$command"; fi
+  connect_alias "$target" "$command"
+}
+
+cmd_forget() {
+  [[ -n "${1:-}" ]] || die "Usage: $APP forget <name>"
+  [[ -n "$(saved_get "$1")" ]] || die "No saved command: $1"
+  saved_put "$1"
+  echo "✅ Forgot $1"
+}
+
+# ---------- key, tunnel, pull ----------
+
+# Print the default public key, and nothing else, so it can be piped.
+cmd_pub() {
+  local id
+  id="$(expand_tilde "$DEFAULT_IDENTITY")"
+  [[ -f "$id.pub" ]] || die "Public key missing → $id.pub
+Generate: ssh-keygen -t ed25519 -f \"$id\""
+  cat "$id.pub"
+}
+
+# gsh key <name|user@address> [-p port]
+cmd_key() {
+  local id TARGET
+  [[ -n "${1:-}" ]] || die "Usage: $APP key <name|user@address> [-p port]"
+  id="$(block_get "${1#*@}" IdentityFile | tr -d '"')"
+  id="$(expand_tilde "${id:-$DEFAULT_IDENTITY}")"
+  [[ -f "$id.pub" ]] || die "Public key missing → $id.pub
+Generate: ssh-keygen -t ed25519 -f \"$id\""
+  opts_for "$1"
+  if [[ "${2:-}" == "-p" ]]; then valid_port "${3:-}"; SSH_OPTS+=(-p "$3"); fi
+
+  # The key goes over stdin; a password prompt reads the terminal directly.
+  # shellcheck disable=SC2016
+  run_ssh -o PreferredAuthentications=publickey,keyboard-interactive,password "$TARGET" "sh -c '"'
+    umask 077
+    key=$(cat)
+    f=$HOME/.ssh/authorized_keys
+    mkdir -p "$HOME/.ssh" && touch "$f" || exit 1
+    if grep -qxF -e "$key" "$f"; then exit 0; fi
+    if [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+    echo "$key" >> "$f" || exit 1
+    if command -v restorecon >/dev/null 2>&1; then restorecon -RF "$HOME/.ssh"; fi
+    exit 0
+  '"'" < "$id.pub" || die "Could not install the key on $TARGET"
+
+  if batch_ssh -i "$id" "$TARGET" "exit 0" >/dev/null 2>&1; then
+    echo "✅ Key installed, login without a password works: $TARGET"
+  else
+    die "The key was copied, but the server does not accept it. Check PubkeyAuthentication in its sshd_config."
+  fi
+}
+
+# gsh tunnel <name|user@address> <[host:]port> [local port]
+cmd_tunnel() {
+  local TARGET dest="${2:-}" port lport
+  [[ $# -ge 2 ]] || die "Usage: $APP tunnel <server> <[host:]port> [local port]"
+  port="${dest##*:}"
+  if [[ "$dest" == *:* ]]; then dest="${dest%:*}"; else dest="localhost"; fi
+  lport="${3:-$port}"
+  valid_host "$dest"; valid_port "$port"; valid_port "$lport"
+  opts_for "$1"
+  echo "🔌 127.0.0.1:$lport → $dest:$port on $1   (Ctrl-C to close)"
+  ssh_session "$TARGET" -N -o ExitOnForwardFailure=yes -L "127.0.0.1:$lport:$dest:$port"
+}
+
+# gsh pull <server>: copy the server list from another machine's ~/.ssh/config.
+# Only host, user, port, jump and tags are taken: options such as ProxyCommand
+# would let that machine run commands here. Private keys are never copied.
+cmd_pull() {
+  local src="${1:-}" TARGET tmp work id jump="" plan="" new=0 changed=0 same=0 took=0
+  local S=$'\037' name host user port rjump tags l lhost luser lport ljump ltags
+  [[ -n "$src" ]] || die "Usage: $APP pull <server>"
+  opts_for "$src"
+  tmp="$(mktemp)"
+  work="$(work_copy)"
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp' '$work'" EXIT
+  run_ssh -n "$TARGET" 'cat ~/.ssh/config' > "$tmp" || die "Could not read ~/.ssh/config on $src"
+
+  while IFS="$S" read -r name host user port rjump tags; do
+    [[ "$name" != "$src" ]] || continue
+    if ! [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && "$host" =~ ^[A-Za-z0-9_:][A-Za-z0-9._:-]*$ &&
+      "$user" =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*)?$ && "$port" =~ ^[0-9]{1,5}$ &&
+      "$rjump" =~ ^([A-Za-z0-9_][A-Za-z0-9._:@,-]*)?$ && "$tags" != *[[:cntrl:]]* ]]; then
+      echo "⚠️  Skipped $(printf '%q' "$name"): unusual or missing values" >&2
+      continue
+    fi
+    l="$(dump_servers | NAME="$name" awk -F '\037' '$1==ENVIRON["NAME"] {print; exit}')"
+    if [[ -z "$l" ]]; then
+      if is_host "$name"; then same=$((same + 1)); continue; fi # shares a Host line here
+      case " $COMMANDS " in *" $name "*) echo "⚠️  '$name' is also a gsh command. Connect with: $APP -- $name" >&2 ;; esac
+      new=$((new + 1))
+      echo "  + $name  ${user:+$user@}$host:$port"
+      plan="${plan}new$S$name$S$host$S$user$S$port$S$rjump$S$tags"$'\n'
+      continue
+    fi
+    IFS="$S" read -r _ lhost luser lport ljump ltags <<<"$l"
+    # A value missing over there is not a reason to drop ours.
+    user="${user:-$luser}"; rjump="${rjump:-$ljump}"; tags="${tags:-$ltags}"
+    if [[ "$host$S$user$S$port$S$rjump$S$tags" == "$lhost$S$luser$S$lport$S$ljump$S$ltags" ]]; then
+      same=$((same + 1)); continue
+    fi
+    changed=$((changed + 1))
+    echo "  ~ $name"
+    echo "      here:  $luser@$lhost:$lport${ljump:+  jump=$ljump}${ltags:+  tags=$ltags}"
+    echo "      $src:  $user@$host:$port${rjump:+  jump=$rjump}${tags:+  tags=$tags}"
+    plan="${plan}set$S$name$S$host$S$user$S$port$S$rjump$S$tags"$'\n'
+  done < <(SSH_CONFIG="$tmp"; dump_servers)
+
+  echo "$new new, $changed different, $same the same"
+  [[ -n "$plan" ]] || { echo "✅ Nothing to do."; return 0; }
+  if [[ $new -gt 0 ]]; then
+    if confirm_yn "Add the $new new server(s)?"; then
+      if confirm_yn "Connect to them through $src (needed if their firewall only allows it)?"; then jump="$src"; fi
+    else
+      new=0
+    fi
+  fi
+  id="$(expand_tilde "$DEFAULT_IDENTITY")"
+  [[ -f "$id" ]] || id=""
+  local action
+  while IFS="$S" read -r -u 3 action name host user port rjump tags; do
+    if [[ "$action" == new ]]; then
+      [[ $new -gt 0 ]] || continue
+      write_block "$name" "$host" "$user" "$port" "$id" "${rjump:-$jump}" "$tags" >> "$work"
+    elif [[ "$action" == set ]]; then
+      confirm_yn "Use the version from $src for '$name'?" || continue
+      block_edit set "$work" "$name" "#gsh-tags:" "$tags"
+      block_edit set "$work" "$name" ProxyJump "$rjump"
+      block_edit set "$work" "$name" Port "$port"
+      block_edit set "$work" "$name" User "$user"
+      block_edit set "$work" "$name" HostName "$host"
+    else
+      continue
+    fi
+    took=$((took + 1))
+  done 3<<<"$plan"
+  commit_config "$work"
+  echo "✅ $took server(s) changed"
+  if [[ $took -gt 0 ]]; then echo "Revert with: $APP undo"; fi
 }
 
 # gsh cp <scp args...>
@@ -748,7 +1037,9 @@ cmd_completion() {
 _gsh() {
   local cur="${COMP_LINE:0:COMP_POINT}" words
   cur="${cur##* }"
-  if [[ $COMP_CWORD -eq 1 ]]; then words="$(gsh __complete all)"; else words="$(gsh __complete hosts)"; fi
+  if [[ $COMP_CWORD -eq 1 ]]; then words="$(gsh __complete all)"
+  elif [[ "${COMP_WORDS[1]}" == do || "${COMP_WORDS[1]}" == forget ]]; then words="$(gsh __complete saved)"
+  else words="$(gsh __complete hosts)"; fi
   COMPREPLY=($(compgen -W "$words" -- "$cur"))
   # bash splits words at "@", so it must not be repeated in the reply
   if [[ "$cur" == @* && "$COMP_WORDBREAKS" == *@* ]]; then COMPREPLY=("${COMPREPLY[@]#@}"); fi
@@ -761,6 +1052,8 @@ _gsh() {
   local -a words_
   if (( CURRENT == 2 )); then
     words_=(${(f)"$(gsh __complete all)"})
+  elif [[ $words[2] == (do|forget) ]]; then
+    words_=(${(f)"$(gsh __complete saved)"})
   else
     words_=(${(f)"$(gsh __complete hosts)"})
     _files
@@ -776,6 +1069,7 @@ EOF
 }
 
 cmd_complete_words() {
+  if [[ "${1:-}" == saved ]]; then cut -f1 "$SAVED_FILE" 2>/dev/null || true; return 0; fi
   if [[ "${1:-}" == all ]]; then tr ' ' '\n' <<<"$COMMANDS"; fi
   list_hosts
   echo "@all"
@@ -796,13 +1090,22 @@ Connect:
 Servers:
   gsh add|update|rm <name>
   gsh ls [-q] [@tag]           List details (-q: names only)
+  gsh pub                      Print the default public key
+  gsh key <name>               Install your public key (asks for the password once)
+  gsh pull <server>            Copy the server list from another machine
   gsh sort
   gsh undo                     Revert the last config change
 
 Many servers:
-  gsh run <@tag|@all|name> <command>
+  gsh run [-p] <@tag|@all|name> <command>   (-p: in parallel)
   gsh check [@tag|name]        Test which servers are reachable
   gsh cp [-r] <file> <name>:<path>
+  gsh tunnel <name> <[host:]port> [local port]
+
+Saved commands:
+  gsh save <name> <server|@tag> <command>
+  gsh do [name] [extra args]   Run it (no name: list all)
+  gsh forget <name>
 
 Backup:
   gsh backup
@@ -831,6 +1134,13 @@ main() {
     run) cmd_run "$@" ;;
     check) cmd_check "$@" ;;
     cp) cmd_cp "$@" ;;
+    pub) cmd_pub ;;
+    key) cmd_key "$@" ;;
+    pull) cmd_pull "$@" ;;
+    tunnel) cmd_tunnel "$@" ;;
+    save) cmd_save "$@" ;;
+    do) cmd_do "$@" ;;
+    forget) cmd_forget "$@" ;;
     backup) cmd_backup ;;
     restore) cmd_restore "$@" ;;
     completion) cmd_completion "$@" ;;

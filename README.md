@@ -94,6 +94,8 @@ gsh 1.1.1.1                 # same, tries root, then ubuntu, then admin
 gsh 1.1.1.1 -p 2222         # custom port (-p comes right after the address)
 ```
 
+After a direct login, gsh offers to save the server under a name.
+
 `gsh <ip>` makes up to four login attempts. If your firewall bans after a few failed logins, use `user@ip`.
 
 ### Manage servers
@@ -102,6 +104,8 @@ gsh 1.1.1.1 -p 2222         # custom port (-p comes right after the address)
 gsh add web1                # asks for host, port, user, key, jump server and tags
 gsh update web1             # Enter keeps the current value, other settings stay untouched
 gsh rm web1
+gsh pub                     # print your default public key
+gsh key web1                # install that key on the server (asks for the password once)
 gsh ls                      # table: host, user, port, jump server, key, tags
 gsh ls @iran                # only servers with this tag
 gsh ls -q                   # names only, for scripts
@@ -113,10 +117,39 @@ Tags are stored in `~/.ssh/config` as a `#gsh-tags:` comment inside the server's
 
 If a server has the same name as a gsh command, connect with `gsh -- <name>`.
 
+### Copy the server list from another machine
+
+```bash
+gsh pull Neon
+```
+
+Reads `~/.ssh/config` on `Neon`, shows what is new or different, and asks before changing anything. Only host, user, port, jump server and tags are copied, never private keys or other options. Servers that exist only here are kept.
+
+### Saved commands
+
+```bash
+gsh save sync web1 "cd /var/www/app && php artisan orders:sync"
+gsh do sync                 # run it
+gsh do sync --apply         # with extra arguments
+gsh do                      # list all
+gsh forget sync
+```
+
+The target can also be a tag: `gsh save up @iran uptime`. Commands are stored as plain text in `~/.ssh/.gsh-commands`, so do not put passwords in them.
+
+### Tunnel
+
+```bash
+gsh tunnel web1 3306        # the server's port 3306 on 127.0.0.1:3306
+gsh tunnel web1 3306 13306  # on local port 13306
+gsh tunnel web1 10.0.0.5:80 8080
+```
+
 ### Many servers
 
 ```bash
 gsh run @iran "uptime"      # or @all, or one name
+gsh run -p @iran "uptime"   # in parallel, 8 at a time
 gsh check                   # which servers are reachable
 gsh check @iran
 gsh cp file.txt web1:/tmp   # also: gsh cp -r web1:/var/log ./logs

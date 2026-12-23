@@ -131,6 +131,58 @@ rm "$T/reply"; calls >/dev/null
 g cp f zeta:/tmp; ok "cp" "$(calls)" "f zeta:/tmp"
 g run @none x >/dev/null 2>&1; ok "unknown tag fails" "$?" "1"
 
+g run -p @all x >/dev/null; ok "parallel run reaches all" "$(calls | grep -c ' x$')" "2"
+for i in $(seq 17); do printf '\nHost p%02d\n  HostName 4.4.4.%s\n  #gsh-tags: many\n' "$i" "$i"; done >> "$C"
+echo 'case "$*" in *p08*|*p17*) exit 3;; *p01*) sleep 0.3;; esac' > "$T/reply"
+out="$(g run -p @many x 2>&1)"
+ok "parallel output is in order" "$(grep -o '^── .*' <<<"$out" | tr -d '\n')" "$(for i in $(seq 17); do printf '── p%02d' "$i"; done)"
+has "parallel run reports failures" "$out" "Failed on: p08 p17"
+rm "$T/reply"; reset; calls >/dev/null
+
+# saved commands
+g save up zeta 'cd /x && ls "a b"' >/dev/null
+g do up --apply 'c d'; ok "do adds quoted arguments" "$(calls)" 'zeta cd /x && ls "a b" --apply c\ d'
+g save all @iran date >/dev/null; g do all >/dev/null; has "do on a tag" "$(calls)" "zeta date"
+echo y | g save up alpha 'echo \n' >/dev/null; g do up; ok "save replaces, keeps backslashes" "$(calls)" 'alpha echo \n'
+g save bad nope x >/dev/null 2>&1; ok "save checks the server" "$?" "1"
+g forget up >/dev/null; ok "forget" "$(g __complete saved)" "all"
+
+# pub, tunnel
+echo "ssh-ed25519 AAA me" > "$T/.ssh/id_ed25519.pub"
+ok "pub" "$(g pub)" "ssh-ed25519 AAA me"
+g tunnel zeta 3306 13306 >/dev/null; ok "tunnel" "$(calls)" "zeta -N -o ExitOnForwardFailure=yes -L 127.0.0.1:13306:localhost:3306"
+g tunnel zeta 10.0.0.5:80 >/dev/null; has "tunnel to another host" "$(calls)" "127.0.0.1:80:10.0.0.5:80"
+
+# pull
+cat > "$T/remote-config" <<'E'
+Host hub
+  HostName 9.9.9.9
+Host fresh
+  HostName 6.6.6.6
+  User admin
+  ProxyCommand touch /tmp/evil
+  IdentityFile /home/other/.ssh/id_rsa
+Host evil
+  HostName -oProxyCommand=x
+Host alpha
+  HostName 7.7.7.7
+  User bob
+Host zeta
+  HostName 1.1.1.1
+  Port 2222
+E
+printf '\nHost hub\n  HostName 9.9.9.9\n' >> "$C"; before="$(cat "$C")"
+echo 'case "$*" in *config*) cat "$HOME/remote-config";; esac' > "$T/reply"
+out="$(g pull hub </dev/null 2>&1)"; has "pull compares" "$out" "1 new, 1 different, 1 the same"
+ok "pull without answers changes nothing" "$(cat "$C")" "$before"
+printf 'y\ny\ny\n' | g pull hub >/dev/null 2>&1
+has "pull adds through the jump server" "$(g ls)" "fresh  6.6.6.6  admin  22    hub"
+has "pull updates, keeps our jump" "$(g ls)" "alpha  7.7.7.7  bob    22    zeta"
+ok "pull never copies commands or odd hosts" "$(grep -cE 'ProxyCommand|evil|/home/other' "$C")" "0"
+has "pull again finds nothing" "$(g pull hub 2>&1)" "Nothing to do"
+rm "$T/reply"; g undo >/dev/null; ok "undo restores pull" "$(cat "$C")" "$before"
+calls >/dev/null
+
 # settings and backup
 secret="p@ss w\$rd'\"\\"
 printf '\n\n%s\n@chan\n%s\n\n\n' "123:ABC" "$secret" | g init >/dev/null 2>&1
