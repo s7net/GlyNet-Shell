@@ -70,3 +70,5 @@ fi
 echo
 echo "🎉 GlyNet Shell installed successfully!"
 echo "Run: gsh --help"
+echo "Tab completion: add this to ~/.bashrc (or use zsh in ~/.zshrc):"
+echo '  source <(gsh completion bash)'

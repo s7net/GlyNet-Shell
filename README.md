@@ -19,7 +19,8 @@ gsh helps you centralize SSH management through a single intermediary server (ju
 
   * `~/.ssh`
   * `~/bin`
-* Encrypted ZIP backups
+* AES-256 encrypted backups
+* Direct connect to unsaved servers, jump servers, tags, bulk commands, health check
 * Optional Telegram backup upload
 * Designed for jump server workflows
 * Zero database / zero daemon — pure bash
@@ -82,75 +83,74 @@ gsh init
 
 ## 🚀 Usage
 
-### Add New Server
+### Connect
 
 ```bash
-gsh add server-name
+gsh                         # pick a server from a list (uses fzf if installed)
+gsh web1                    # connect
+gsh web1 uptime             # run one command
+gsh root@1.1.1.1            # not saved yet: connect with the default key
+gsh 1.1.1.1                 # same, tries root, then ubuntu, then admin
+gsh 1.1.1.1 -p 2222         # custom port (-p comes right after the address)
 ```
 
----
+`gsh <ip>` makes up to four login attempts. If your firewall bans after a few failed logins, use `user@ip`.
 
-### Connect to Server
-
-```bash
-gsh server-name
-```
-
----
-
-### Update Server
+### Manage servers
 
 ```bash
-gsh update server-name
-```
-
----
-
-### Remove Server
-
-```bash
-gsh rm server-name
-```
-
----
-
-### List Servers
-
-```bash
-gsh ls
-```
-
----
-
-### Sort SSH Config
-
-```bash
+gsh add web1                # asks for host, port, user, key, jump server and tags
+gsh update web1             # Enter keeps the current value, other settings stay untouched
+gsh rm web1
+gsh ls                      # table: host, user, port, jump server, key, tags
+gsh ls @iran                # only servers with this tag
+gsh ls -q                   # names only, for scripts
 gsh sort
+gsh undo                    # revert the last config change (last 20 are kept)
+```
+
+Tags are stored in `~/.ssh/config` as a `#gsh-tags:` comment inside the server's block.
+
+If a server has the same name as a gsh command, connect with `gsh -- <name>`.
+
+### Many servers
+
+```bash
+gsh run @iran "uptime"      # or @all, or one name
+gsh check                   # which servers are reachable
+gsh check @iran
+gsh cp file.txt web1:/tmp   # also: gsh cp -r web1:/var/log ./logs
+```
+
+### Tab completion
+
+```bash
+source <(gsh completion bash)   # in ~/.bashrc
+source <(gsh completion zsh)    # in ~/.zshrc
+```
+
+### Update gsh
+
+```bash
+gsh self-update
+gsh version
 ```
 
 ---
 
 ## 💾 Backup & Restore
 
-### Create Backup
-
 ```bash
 gsh backup
+gsh restore gsh-backup-20260101-120000.tar.gz.enc
 ```
 
-Creates encrypted backup of:
+The backup holds `~/.ssh` (keys, config, gsh settings) and `~/bin`, encrypted with AES-256. If Telegram is configured it is sent there and the local copy is deleted. Old `.zip` backups can still be restored.
 
-* SSH keys
-* SSH config
-* gsh config
-* bin tools
-
----
-
-### Restore Backup
+To open a backup without gsh:
 
 ```bash
-gsh restore backup.zip
+openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 600000 -in FILE | tar xz
 ```
 
 ---
@@ -159,7 +159,7 @@ gsh restore backup.zip
 
 * `.gsh.env` stored with `chmod 600`
 * `.ssh` enforced as `700`
-* Backup ZIP supports password encryption
+* Backups are encrypted with AES-256 (openssl)
 * No telemetry
 * No background services
 
@@ -179,12 +179,12 @@ Perfect for:
 
 ## 🛠 Requirements
 
-Usually preinstalled on most Linux systems:
+Works on Linux and macOS. Usually preinstalled:
 
 * bash
 * ssh
 * curl or wget
-* zip or 7z (for backup)
+* openssl (for backup), unzip (only for old `.zip` backups)
 
 ---
 
