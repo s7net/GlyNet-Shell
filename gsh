@@ -3,13 +3,14 @@
 set -euo pipefail
 
 APP="gsh"
-VERSION="2.1.0"
+VERSION="2.2.0"
 
 SSH_DIR="$HOME/.ssh"
 SSH_CONFIG="$SSH_DIR/config"
 GSH_ENV_FILE="$SSH_DIR/.gsh.env"
 UNDO_DIR="$SSH_DIR/.gsh-undo"
 UNDO_KEEP=20
+KEYS_FILE="$SSH_DIR/.gsh-keys" # servers where the key is installed or was declined
 SAVED_FILE="$SSH_DIR/.gsh-commands" # name<TAB>target<TAB>command
 BIN_DIR="$HOME/bin"
 GSH_URL="${GSH_URL:-https://raw.githubusercontent.com/s7net/GlyNet-Shell/refs/heads/main/gsh}"
@@ -312,12 +313,109 @@ offer_save() {
   echo "✅ Saved. Next time: $APP $name"
 }
 
+# Private key used for a target: its IdentityFile in the config, else the default key.
+identity_for() {
+  local id
+  id="$(block_get "${1#*@}" IdentityFile | tr -d '"')"
+  expand_tilde "${id:-$DEFAULT_IDENTITY}"
+}
+
+# install_key <target> <public key file> [ssh options...]
+# The key goes over stdin; a password prompt reads the terminal directly.
+install_key() {
+  local target="$1" pub="$2"
+  shift 2
+  # shellcheck disable=SC2016
+  run_ssh "$@" -o PreferredAuthentications=publickey,keyboard-interactive,password "$target" "sh -c '"'
+    umask 077
+    key=$(cat)
+    f=$HOME/.ssh/authorized_keys
+    mkdir -p "$HOME/.ssh" && touch "$f" || exit 1
+    set -- $key
+    if grep -qF -e "$2" "$f"; then exit 0; fi
+    if [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+    echo "$key" >> "$f" || exit 1
+    if command -v restorecon >/dev/null 2>&1; then restorecon -RF "$HOME/.ssh"; fi
+    exit 0
+  '"'" < "$pub"
+}
+
+# Asking for the key on exit. The login is kept open as a shared connection,
+# so checking and installing the key does not need the password again.
+MUX_DIR="" MUX_OPTS=() KEY_ID="" KEY_PUB=""
+
+mux_close() {
+  [[ -n "$MUX_DIR" ]] || return 0
+  ssh -o "ControlPath=$MUX_DIR/s" -O exit gsh >/dev/null 2>&1 || true
+  rm -rf "$MUX_DIR"
+  MUX_DIR="" MUX_OPTS=()
+}
+
+# Call before an interactive login; does nothing if this server was settled earlier.
+key_offer_prepare() {
+  local pub
+  MUX_OPTS=() KEY_PUB=""
+  [[ $# -eq 1 && -t 0 && -t 1 ]] || return 0
+  pub="$(identity_for "$1").pub"
+  [[ -f "$pub" ]] || return 0
+  # user@host:port plus the key itself, so a new key is offered again
+  KEY_ID="$(ssh -G ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$1" 2>/dev/null | awk '
+    $1=="user" {u=$2} $1=="hostname" {h=$2} $1=="hostkeyalias" {a=$2} $1=="port" {p=$2}
+    END { print u "@" (a=="" || a=="none" ? h : a) ":" p }') $(awk 'NR==1 {print $2}' "$pub")"
+  if grep -qxF -e "$KEY_ID" "$KEYS_FILE" 2>/dev/null; then return 0; fi
+  KEY_PUB="$pub"
+  # /tmp, because socket paths are limited to about 100 characters
+  MUX_DIR="$(mktemp -d /tmp/gsh.XXXXXX)"
+  trap mux_close EXIT
+  MUX_OPTS=(-o ControlMaster=yes -o "ControlPath=$MUX_DIR/s" -o ControlPersist=300)
+}
+
+# Call after the login ended normally.
+key_offer() {
+  local target="$1" ans rc=0 mux
+  [[ -n "$KEY_PUB" ]] || return 0
+  mux=(-o ControlMaster=no -o "ControlPath=$MUX_DIR/s")
+  # shellcheck disable=SC2016
+  run_ssh "${mux[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$target" "sh -c '"'
+    set -- $(cat)
+    grep -qF -e "$2" "$HOME/.ssh/authorized_keys" 2>/dev/null || exit 10
+  '"'" < "$KEY_PUB" >/dev/null 2>&1 || rc=$?
+  if [[ $rc -eq 0 ]]; then echo "$KEY_ID" >> "$KEYS_FILE"; return 0; fi
+  [[ $rc -eq 10 ]] || return 0 # not a normal shell account, or the connection is gone
+  echo
+  read -r -p "🔑 Your key is not on this server. Install it? (y = yes, n = not now, never): " ans || return 0
+  case "$ans" in
+    [Yy]|[Yy][Ee][Ss])
+      if install_key "$target" "$KEY_PUB" "${mux[@]}"; then
+        echo "$KEY_ID" >> "$KEYS_FILE"
+        if batch_ssh -o ControlPath=none -i "${KEY_PUB%.pub}" "$target" "exit 0" >/dev/null 2>&1; then
+          echo "✅ Key installed. Next login needs no password."
+        else
+          echo "⚠️  Key copied, but login with it did not work. Check PubkeyAuthentication on the server, or the key's passphrase." >&2
+        fi
+      else
+        echo "❌ Could not install the key." >&2
+      fi ;;
+    [Nn][Ee][Vv][Ee][Rr]) echo "$KEY_ID" >> "$KEYS_FILE" ;;
+  esac
+}
+
+login_done() { # <exit code> <target>
+  if [[ "$1" -ne 255 ]]; then
+    key_offer "$2"
+    offer_save "$1"
+  fi
+  mux_close
+}
+
 # ssh_session <target> [ssh args / command...]
 ssh_session() {
   local target="$1" rc=0 bad
-  run_ssh "$@" || rc=$?
+  key_offer_prepare "$@"
+  run_ssh ${MUX_OPTS[@]+"${MUX_OPTS[@]}"} "$@" || rc=$?
   # 255 is ssh's own failure; anything else is the remote command's exit code.
-  if [[ $rc -ne 255 ]]; then offer_save "$rc"; exit "$rc"; fi
+  login_done "$rc" "$target"
+  [[ $rc -eq 255 ]] || exit "$rc"
 
   bad="$(changed_host_key "$target")"
   [[ -n "$bad" ]] || exit 255
@@ -327,9 +425,15 @@ ssh_session() {
   [[ -t 0 ]] || { echo "To accept it: ssh-keygen -R '$bad'" >&2; exit 255; }
   confirm_yn "Remove the old key and retry?" || { echo "❌ Aborted, nothing changed."; exit 255; }
   ssh-keygen -R "$bad" >/dev/null 2>&1 || die "Could not remove the old key of $bad"
+  # Probably a reinstalled server, so the key has to be checked again.
+  if [[ -n "$KEY_ID" && -f "$KEYS_FILE" ]]; then
+    grep -vxF -e "$KEY_ID" "$KEYS_FILE" > "$KEYS_FILE.tmp" || true
+    mv "$KEYS_FILE.tmp" "$KEYS_FILE"
+  fi
+  key_offer_prepare "$@"
   rc=0
-  run_ssh "$@" || rc=$?
-  offer_save "$rc"
+  run_ssh ${MUX_OPTS[@]+"${MUX_OPTS[@]}"} "$@" || rc=$?
+  login_done "$rc" "$target"
   exit "$rc"
 }
 
@@ -773,26 +877,13 @@ Generate: ssh-keygen -t ed25519 -f \"$id\""
 cmd_key() {
   local id TARGET
   [[ -n "${1:-}" ]] || die "Usage: $APP key <name|user@address> [-p port]"
-  id="$(block_get "${1#*@}" IdentityFile | tr -d '"')"
-  id="$(expand_tilde "${id:-$DEFAULT_IDENTITY}")"
+  id="$(identity_for "$1")"
   [[ -f "$id.pub" ]] || die "Public key missing → $id.pub
 Generate: ssh-keygen -t ed25519 -f \"$id\""
   opts_for "$1"
   if [[ "${2:-}" == "-p" ]]; then valid_port "${3:-}"; SSH_OPTS+=(-p "$3"); fi
 
-  # The key goes over stdin; a password prompt reads the terminal directly.
-  # shellcheck disable=SC2016
-  run_ssh -o PreferredAuthentications=publickey,keyboard-interactive,password "$TARGET" "sh -c '"'
-    umask 077
-    key=$(cat)
-    f=$HOME/.ssh/authorized_keys
-    mkdir -p "$HOME/.ssh" && touch "$f" || exit 1
-    if grep -qxF -e "$key" "$f"; then exit 0; fi
-    if [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
-    echo "$key" >> "$f" || exit 1
-    if command -v restorecon >/dev/null 2>&1; then restorecon -RF "$HOME/.ssh"; fi
-    exit 0
-  '"'" < "$id.pub" || die "Could not install the key on $TARGET"
+  install_key "$TARGET" "$id.pub" || die "Could not install the key on $TARGET"
 
   if batch_ssh -i "$id" "$TARGET" "exit 0" >/dev/null 2>&1; then
     echo "✅ Key installed, login without a password works: $TARGET"

@@ -96,6 +96,8 @@ gsh 1.1.1.1 -p 2222         # custom port (-p comes right after the address)
 
 After a direct login, gsh offers to save the server under a name.
 
+When you leave a server that does not have your key yet, gsh offers to install it, without asking for the password again. Answer `never` to stop being asked for that server (remembered in `~/.ssh/.gsh-keys`).
+
 `gsh <ip>` makes up to four login attempts. If your firewall bans after a few failed logins, use `user@ip`.
 
 ### Manage servers
