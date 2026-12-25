@@ -96,7 +96,12 @@ gsh 1.1.1.1 -p 2222         # custom port (-p comes right after the address)
 
 After a direct login, gsh offers to save the server under a name.
 
-When you leave a server that does not have your key yet, gsh offers to install it, without asking for the password again. Answer `never` to stop being asked for that server (remembered in `~/.ssh/.gsh-keys`).
+Right after login, gsh may ask two things before the shell opens:
+
+* **Install your key**, if the server does not have it. The password is not asked again. `never` stops the question for that server.
+* **Set the hostname** to the server's name in gsh. Asked only once per server, only with root or sudo rights, and never on cPanel servers.
+
+Answers are remembered in `~/.ssh/.gsh-keys`.
 
 `gsh <ip>` makes up to four login attempts. If your firewall bans after a few failed logins, use `user@ip`.
 
@@ -118,6 +123,36 @@ gsh undo                    # revert the last config change (last 20 are kept)
 Tags are stored in `~/.ssh/config` as a `#gsh-tags:` comment inside the server's block.
 
 If a server has the same name as a gsh command, connect with `gsh -- <name>`.
+
+### Continue after a dropped connection
+
+If the server has `tmux`, your shell survives a lost connection. gsh offers to reconnect, and the next `gsh web1` offers to continue.
+
+```bash
+gsh sessions                # list kept sessions
+gsh resume                  # continue the newest dropped one (or: gsh resume 2, gsh resume web1)
+gsh sessions kill 2         # close one for good
+```
+
+`exit` ends a session normally. A server restart ends it too. To turn this off, set `KEEP_SESSIONS="0"` in `~/.ssh/.gsh.env`.
+
+### Change the hostname
+
+```bash
+gsh hostname web1                    # use the name from gsh
+gsh hostname web1 db.example.com
+```
+
+Uses `hostnamectl` and adds the name to `/etc/hosts` if it is missing there.
+
+### Replace your key everywhere
+
+```bash
+gsh rotate                  # create a new key
+gsh rotate ~/new_key        # or use this private key
+```
+
+Adds the new key to every server that uses the default key, tests the login, and only then removes the old key (it asks first). Servers that fail keep the old key and stay reachable. The old key is saved next to the new one as `*.old-<date>`. GitHub and servers that are not in gsh must be updated by hand.
 
 ### Copy the server list from another machine
 

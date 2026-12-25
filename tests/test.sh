@@ -108,7 +108,7 @@ g zeta uptime -p; ok "command is passed" "$(calls)" "zeta uptime -p"
 echo 'exit 3' > "$T/reply"; g zeta; ok "exit code kept, no reconnect" "$? $(calls)" "3 zeta"
 rm "$T/reply"
 FH=x.test g zeta; has "CNAME resolves to the address" "$(calls)" "HostName=5.5.5.5 -o HostKeyAlias=x.test"
-g root@1.2.3.4 -p 2200 ls; ok "direct with user" "$(calls)" "-o StrictHostKeyChecking=accept-new -i $T/.ssh/id_ed25519 -o IdentitiesOnly=yes -p 2200 root@1.2.3.4 ls"
+g root@1.2.3.4 -p 2200 ls; ok "direct with user" "$(calls)" "-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -i $T/.ssh/id_ed25519 -o IdentitiesOnly=yes -p 2200 root@1.2.3.4 ls"
 g bob@zeta; ok "user@alias uses the alias config" "$(calls)" "bob@zeta"
 echo 'case "$*" in *BatchMode*root@*) exit 142;; *BatchMode*ubuntu@*) echo "Permission denied (publickey)." >&2; exit 255;; esac' > "$T/reply"
 g 1.2.3.4 2>/dev/null; ok "ip tries root, ubuntu, admin" "$(calls | grep -o '[a-z]*@1.2.3.4.*')" "root@1.2.3.4 exit 0

@@ -3,19 +3,20 @@
 set -euo pipefail
 
 APP="gsh"
-VERSION="2.2.0"
+VERSION="2.3.0"
 
 SSH_DIR="$HOME/.ssh"
 SSH_CONFIG="$SSH_DIR/config"
 GSH_ENV_FILE="$SSH_DIR/.gsh.env"
 UNDO_DIR="$SSH_DIR/.gsh-undo"
 UNDO_KEEP=20
-KEYS_FILE="$SSH_DIR/.gsh-keys" # servers where the key is installed or was declined
+KEYS_FILE="$SSH_DIR/.gsh-keys" # login questions that were already answered
+SESSIONS_DIR="$SSH_DIR/.gsh-sessions" # one file per kept session: pid<TAB>port<TAB>started<TAB>target
 SAVED_FILE="$SSH_DIR/.gsh-commands" # name<TAB>target<TAB>command
 BIN_DIR="$HOME/bin"
 GSH_URL="${GSH_URL:-https://raw.githubusercontent.com/s7net/GlyNet-Shell/refs/heads/main/gsh}"
 
-COMMANDS="add update rm ls sort undo init run check cp pub key pull tunnel save do forget backup restore completion self-update version help"
+COMMANDS="add update rm ls sort undo init run check cp pub key rotate hostname sessions resume pull tunnel save do forget backup restore completion self-update version help"
 DIRECT_USERS="root ubuntu admin"
 
 mkdir -p "$SSH_DIR" "$BIN_DIR"
@@ -31,6 +32,7 @@ TG_CHAT_ID=""
 BACKUP_ZIP_PASS=""
 RESOLVE_HOST_BEFORE_CONNECT="1"
 RESOLVE_PREFER="ipv4" # ipv4|ipv6|any
+KEEP_SESSIONS="1"
 
 if [[ -f "$GSH_ENV_FILE" ]]; then
   # shellcheck disable=SC1090
@@ -85,7 +87,7 @@ save_gsh_env() {
   (
     umask 077
     for k in DEFAULT_IDENTITY SETUP_SSH_URL TG_BOT_TOKEN TG_CHAT_ID BACKUP_ZIP_PASS \
-      RESOLVE_HOST_BEFORE_CONNECT RESOLVE_PREFER; do
+      RESOLVE_HOST_BEFORE_CONNECT RESOLVE_PREFER KEEP_SESSIONS; do
       printf '%s=%q\n' "$k" "${!k}"
     done > "$GSH_ENV_FILE"
   )
@@ -257,7 +259,7 @@ opts_for_alias() {
 opts_for_direct() {
   local id
   id="$(expand_tilde "$DEFAULT_IDENTITY")"
-  SSH_OPTS=(-o StrictHostKeyChecking=accept-new)
+  SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
   if [[ -f "$id" ]]; then
     SSH_OPTS+=(-i "$id" -o IdentitiesOnly=yes)
   else
@@ -340,100 +342,273 @@ install_key() {
   '"'" < "$pub"
 }
 
-# Asking for the key on exit. The login is kept open as a shared connection,
-# so checking and installing the key does not need the password again.
-MUX_DIR="" MUX_OPTS=() KEY_ID="" KEY_PUB=""
+# ---------- interactive login ----------
+# The login itself is a shared background connection. The questions, the shell and
+# a reconnect all run over it, so the password is asked only once.
+MUX_DIR="" SERVER_ID=""
 
 mux_close() {
   [[ -n "$MUX_DIR" ]] || return 0
   ssh -o "ControlPath=$MUX_DIR/s" -O exit gsh >/dev/null 2>&1 || true
-  rm -rf "$MUX_DIR"
-  MUX_DIR="" MUX_OPTS=()
+  rm -rf "${MUX_DIR:?}"
+  MUX_DIR=""
 }
 
-# Call before an interactive login; does nothing if this server was settled earlier.
-key_offer_prepare() {
-  local pub
-  MUX_OPTS=() KEY_PUB=""
-  [[ $# -eq 1 && -t 0 && -t 1 ]] || return 0
-  pub="$(identity_for "$1").pub"
-  [[ -f "$pub" ]] || return 0
-  # user@host:port plus the key itself, so a new key is offered again
-  KEY_ID="$(ssh -G ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$1" 2>/dev/null | awk '
-    $1=="user" {u=$2} $1=="hostname" {h=$2} $1=="hostkeyalias" {a=$2} $1=="port" {p=$2}
-    END { print u "@" (a=="" || a=="none" ? h : a) ":" p }') $(awk 'NR==1 {print $2}' "$pub")"
-  if grep -qxF -e "$KEY_ID" "$KEYS_FILE" 2>/dev/null; then return 0; fi
-  KEY_PUB="$pub"
+mux_open() {
+  mux_close
   # /tmp, because socket paths are limited to about 100 characters
   MUX_DIR="$(mktemp -d /tmp/gsh.XXXXXX)"
   trap mux_close EXIT
-  MUX_OPTS=(-o ControlMaster=yes -o "ControlPath=$MUX_DIR/s" -o ControlPersist=300)
+  run_ssh -f -N -o ControlMaster=yes -o "ControlPath=$MUX_DIR/s" -o ControlPersist=300 "$1"
 }
 
-# Call after the login ended normally.
-key_offer() {
-  local target="$1" ans rc=0 mux
-  [[ -n "$KEY_PUB" ]] || return 0
-  mux=(-o ControlMaster=no -o "ControlPath=$MUX_DIR/s")
-  # shellcheck disable=SC2016
-  run_ssh "${mux[@]}" -o BatchMode=yes -o ConnectTimeout=8 "$target" "sh -c '"'
-    set -- $(cat)
-    grep -qF -e "$2" "$HOME/.ssh/authorized_keys" 2>/dev/null || exit 10
-  '"'" < "$KEY_PUB" >/dev/null 2>&1 || rc=$?
-  if [[ $rc -eq 0 ]]; then echo "$KEY_ID" >> "$KEYS_FILE"; return 0; fi
-  [[ $rc -eq 10 ]] || return 0 # not a normal shell account, or the connection is gone
-  echo
-  read -r -p "🔑 Your key is not on this server. Install it? (y = yes, n = not now, never): " ans || return 0
-  case "$ans" in
-    [Yy]|[Yy][Ee][Ss])
-      if install_key "$target" "$KEY_PUB" "${mux[@]}"; then
-        echo "$KEY_ID" >> "$KEYS_FILE"
-        if batch_ssh -o ControlPath=none -i "${KEY_PUB%.pub}" "$target" "exit 0" >/dev/null 2>&1; then
-          echo "✅ Key installed. Next login needs no password."
-        else
-          echo "⚠️  Key copied, but login with it did not work. Check PubkeyAuthentication on the server, or the key's passphrase." >&2
-        fi
-      else
-        echo "❌ Could not install the key." >&2
-      fi ;;
-    [Nn][Ee][Vv][Ee][Rr]) echo "$KEY_ID" >> "$KEYS_FILE" ;;
-  esac
-}
+mux_ssh() { run_ssh -o ControlMaster=no -o "ControlPath=$MUX_DIR/s" "$@"; }
 
-login_done() { # <exit code> <target>
-  if [[ "$1" -ne 255 ]]; then
-    key_offer "$2"
-    offer_save "$1"
-  fi
-  mux_close
-}
+answered() { grep -qxF -e "$1" "$KEYS_FILE" 2>/dev/null; }
+remember() { answered "$1" || echo "$1" >> "$KEYS_FILE"; }
 
-# ssh_session <target> [ssh args / command...]
-ssh_session() {
-  local target="$1" rc=0 bad
-  key_offer_prepare "$@"
-  run_ssh ${MUX_OPTS[@]+"${MUX_OPTS[@]}"} "$@" || rc=$?
-  # 255 is ssh's own failure; anything else is the remote command's exit code.
-  login_done "$rc" "$target"
-  [[ $rc -eq 255 ]] || exit "$rc"
-
-  bad="$(changed_host_key "$target")"
-  [[ -n "$bad" ]] || exit 255
+# If the login failed because the host key changed, offer to forget the old key.
+accept_changed_key() {
+  local bad
+  bad="$(changed_host_key "$1")"
+  [[ -n "$bad" ]] || return 1
   echo >&2
   echo "⚠️  The SSH host key of $bad has changed." >&2
   echo "This is normal after a reinstall or IP reuse. Otherwise it may be an attack." >&2
-  [[ -t 0 ]] || { echo "To accept it: ssh-keygen -R '$bad'" >&2; exit 255; }
-  confirm_yn "Remove the old key and retry?" || { echo "❌ Aborted, nothing changed."; exit 255; }
+  [[ -t 0 ]] || { echo "To accept it: ssh-keygen -R '$bad'" >&2; return 1; }
+  confirm_yn "Remove the old key and retry?" || { echo "❌ Aborted, nothing changed."; return 1; }
   ssh-keygen -R "$bad" >/dev/null 2>&1 || die "Could not remove the old key of $bad"
-  # Probably a reinstalled server, so the key has to be checked again.
-  if [[ -n "$KEY_ID" && -f "$KEYS_FILE" ]]; then
-    grep -vxF -e "$KEY_ID" "$KEYS_FILE" > "$KEYS_FILE.tmp" || true
+  # Probably a reinstalled server, so ask the login questions again.
+  if [[ -n "$SERVER_ID" && -f "$KEYS_FILE" ]]; then
+    awk -v id="$SERVER_ID" '$1!=id' "$KEYS_FILE" > "$KEYS_FILE.tmp"
     mv "$KEYS_FILE.tmp" "$KEYS_FILE"
   fi
-  key_offer_prepare "$@"
+}
+
+login() {
+  mux_open "$1" && return 0
+  accept_changed_key "$1" && mux_open "$1"
+}
+
+ask_key() {
+  local target="$1" pub id ans rc=0
+  pub="$(identity_for "$target").pub"
+  [[ -f "$pub" ]] || return 0
+  id="$SERVER_ID $(awk 'NR==1 {print $2}' "$pub")" # a new key is offered again
+  if answered "$id"; then return 0; fi
+  # shellcheck disable=SC2016
+  mux_ssh -o BatchMode=yes "$target" "sh -c '"'
+    set -- $(cat)
+    grep -qF -e "$2" "$HOME/.ssh/authorized_keys" 2>/dev/null || exit 10
+  '"'" < "$pub" >/dev/null 2>&1 || rc=$?
+  if [[ $rc -eq 0 ]]; then remember "$id"; return 0; fi
+  [[ $rc -eq 10 ]] || return 0 # not a normal shell account
+  read -r -p "🔑 Your key is not on this server. Install it? (y = yes, n = not now, never): " ans || return 0
+  case "$ans" in
+    [Yy]|[Yy][Ee][Ss])
+      if ! install_key "$target" "$pub" -o ControlMaster=no -o "ControlPath=$MUX_DIR/s"; then
+        echo "❌ Could not install the key." >&2
+        return 0
+      fi
+      remember "$id"
+      if batch_ssh -o ControlPath=none -i "${pub%.pub}" "$target" "exit 0" >/dev/null 2>&1; then
+        echo "✅ Key installed. Next login needs no password."
+      else
+        echo "⚠️  Key copied, but login with it did not work. Check PubkeyAuthentication on the server, or the key's passphrase." >&2
+      fi ;;
+    [Nn][Ee][Vv][Ee][Rr]) remember "$id" ;;
+  esac
+}
+
+valid_hostname() {
+  local part='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+  [[ ${#1} -le 64 && "$1" =~ ^$part(\.$part)*$ ]]
+}
+
+# set_hostname <target> <validated name> [ssh options...]
+set_hostname() {
+  local target="$1" name="$2" tty=()
+  shift 2
+  if [[ -t 0 && -t 1 ]]; then tty=(-t); fi # sudo may ask for a password
+  # sudo gets slow and prints warnings when the name is missing from /etc/hosts.
+  run_ssh ${tty[@]+"${tty[@]}"} "$@" "$target" "sh -c '
+    s=; [ \$(id -u) = 0 ] || s=sudo
+    \$s hostnamectl set-hostname $name || exit 1
+    grep -qwF -e $name /etc/hosts || echo 127.0.1.1 $name | \$s tee -a /etc/hosts >/dev/null
+  '"
+}
+
+# ask_hostname <server name> <current hostname>: once per server, whatever the answer
+ask_hostname() {
+  local id="$SERVER_ID hostname $1"
+  if [[ "$2" == "$1" ]] || answered "$id" || ! is_host "$1" || ! valid_hostname "$1"; then return 0; fi
+  remember "$id"
+  confirm_yn "🏷  The hostname here is '$2'. Change it to '$1'?" || return 0
+  if set_hostname "$1" "$1" -o ControlMaster=no -o "ControlPath=$MUX_DIR/s"; then
+    echo "✅ Hostname is now $1"
+  else
+    echo "❌ Could not change it. Try later: $APP hostname $1" >&2
+  fi
+}
+
+# ----- kept sessions: the shell runs inside tmux on the server -----
+
+# Command for the server. A private tmux socket, no config, no status bar and no
+# prefix key, so it feels like a plain shell and the user's own tmux still works.
+keep_command() { # new|resume <id>
+  # shellcheck disable=SC2016
+  local pre='infocmp "$TERM" >/dev/null 2>&1 || { TERM=xterm-256color; export TERM; }; '
+  if [[ "$1" == resume ]]; then
+    printf "sh -c '%s'" "${pre}tmux -L gsh has-session -t $2 2>/dev/null || exit 97; exec tmux -u -L gsh attach-session -d -t $2"
+  else
+    printf "sh -c '%s'" "${pre}exec tmux -u -L gsh -f /dev/null start-server \\; set -g status off \\; set -g prefix None \\; set -g mouse off \\; set -s escape-time 10 \\; set -g history-limit 50000 \\; set -g default-terminal screen-256color \\; set -g terminal-overrides \",*:smcup@:rmcup@\" \\; new-session -s $2 \"exec env -u TMUX -u TMUX_PANE \\\"\\\$SHELL\\\" -l\""
+  fi
+}
+
+session_state() { if kill -0 "$1" 2>/dev/null; then echo open; else echo dropped; fi; }
+
+# One line per kept session: id, state, port, started, target
+list_sessions() {
+  local f pid port started target
+  for f in "$SESSIONS_DIR"/*; do
+    [[ -f "$f" ]] || continue
+    IFS=$'\t' read -r pid port started target < "$f" || continue
+    printf '%s\t%s\t%s\t%s\t%s\n' "${f##*/}" "$(session_state "$pid")" "$port" "$started" "$target"
+  done
+}
+
+session_write() { # <id> <port> <started> <target>
+  mkdir -p "$SESSIONS_DIR"
+  chmod 700 "$SESSIONS_DIR"
+  printf '%s\t%s\t%s\t%s\n' "$$" "$2" "$3" "$4" > "$SESSIONS_DIR/$1"
+}
+
+session_forget() { rm -f "${SESSIONS_DIR:?}/${1:?}"; }
+
+# interactive <target> <port or -> [session id to resume]
+interactive() {
+  local target="$1" port="$2" sid="${3:-}" mode=plain rc started probe tmux_ok can_name current old
+  if [[ -n "$sid" ]]; then mode=resume; fi
+  SERVER_ID="$(ssh -G ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$target" 2>/dev/null | awk '
+    $1=="user" {u=$2} $1=="hostname" {h=$2} $1=="hostkeyalias" {a=$2} $1=="port" {p=$2}
+    END { print u "@" (a=="" || a=="none" ? h : a) ":" p }')"
+
+  if [[ $mode == plain ]]; then
+    old="$(list_sessions | T="$target" P="$port" awk -F '\t' '$2=="dropped" && $5==ENVIRON["T"] && $3==ENVIRON["P"] {l=$1 "\t" $4} END {print l}')"
+    if [[ -n "$old" ]] && confirm_yn "⏸  You have a dropped session here from ${old#*$'\t'}. Continue it?"; then
+      sid="${old%%$'\t'*}"; mode=resume
+    fi
+  fi
+
+  login "$target" || exit 255
+
+  if [[ $mode == plain ]]; then
+    ask_key "$target"
+    # Devices without a normal shell do not answer, and get a plain login.
+    # shellcheck disable=SC2016
+    probe="$(mux_ssh -o BatchMode=yes "$target" "sh -c '"'
+      t=no; command -v tmux >/dev/null 2>&1 && t=yes
+      h=no
+      if command -v hostnamectl >/dev/null 2>&1 && [ ! -d /usr/local/cpanel ]; then
+        case " $(id -u) $(id -nG) " in " 0 "*|*" sudo "*|*" wheel "*|*" admin "*) h=yes ;; esac
+      fi
+      echo "gsh-probe $t $h $(hostname)"
+    '"'" </dev/null 2>/dev/null | sed -n 's/^gsh-probe //p' || true)"
+    read -r tmux_ok can_name current <<<"$probe" || true
+    if [[ "$can_name" == yes ]]; then ask_hostname "$target" "$current"; fi
+    if [[ "$KEEP_SESSIONS" == 1 && "$tmux_ok" == yes ]]; then
+      mode=new; sid="g$(date +%s)-$$"
+    elif [[ "$KEEP_SESSIONS" == 1 && "$tmux_ok" == no ]]; then
+      echo "ℹ️  No tmux on this server, so a dropped connection cannot be continued." >&2
+    fi
+  fi
+
+  started="$(date '+%m-%d %H:%M')"
+  if [[ $mode == resume ]]; then started="$(cut -f3 "$SESSIONS_DIR/$sid")"; fi
+  while [[ $mode != plain ]]; do
+    session_write "$sid" "$port" "$started" "$target"
+    rc=0; SECONDS=0
+    mux_ssh -t "$target" "$(keep_command "$mode" "$sid")" || rc=$?
+    if [[ $rc -eq 255 ]]; then
+      mode=resume
+      echo
+      echo "🔌 Connection lost. Your programs are still running on the server."
+      while true; do
+        read -r -p "Enter = reconnect, q = later (with: $APP resume): " probe || exit 255
+        [[ "$probe" != q ]] || exit 255
+        if login "$target"; then break; fi
+      done
+      continue
+    fi
+    # Another window may have taken this session over; then it is not ours to forget.
+    if [[ "$(cut -f1 "$SESSIONS_DIR/$sid" 2>/dev/null)" == "$$" ]]; then session_forget "$sid"; fi
+    if [[ $rc -eq 97 && $mode == resume ]]; then die "That session no longer exists on the server (closed, or the server restarted)."; fi
+    # tmux could not start: do not lock the user out
+    if [[ $rc -ne 0 && $mode == new && $SECONDS -lt 3 ]]; then mode=plain; continue; fi
+    finish_login "$rc"
+  done
   rc=0
-  run_ssh ${MUX_OPTS[@]+"${MUX_OPTS[@]}"} "$@" || rc=$?
-  login_done "$rc" "$target"
+  mux_ssh "$target" || rc=$?
+  finish_login "$rc"
+}
+
+finish_login() {
+  mux_close
+  offer_save "$1"
+  exit "$1"
+}
+
+# gsh sessions [kill <number>]
+cmd_sessions() {
+  local all line sid port target TARGET rc=0
+  all="$(list_sessions)"
+  if [[ "${1:-}" == kill ]]; then
+    [[ "${2:-}" =~ ^[0-9]+$ ]] || die "Usage: $APP sessions kill <number>"
+    line="$(awk -v n="$2" 'NR==n+0' <<<"$all")"
+    [[ -n "$line" ]] || die "No session number $2"
+    IFS=$'\t' read -r sid _ port _ target <<<"$line"
+    opts_for "$target"
+    if [[ "$port" != - ]]; then SSH_OPTS+=(-p "$port"); fi
+    run_ssh "$TARGET" "tmux -L gsh kill-session -t $sid" </dev/null || rc=$?
+    [[ $rc -ne 255 ]] || die "Could not reach $target, session kept in the list."
+    session_forget "$sid"
+    echo "✅ Closed the session on $target"
+    return 0
+  fi
+  if [[ -z "$all" ]]; then echo "No kept sessions."; return 0; fi
+  awk -F '\t' '{printf "%3d) %-8s %s  %s%s\n", NR, $2, $4, $5, ($3=="-" ? "" : ":" $3)}' <<<"$all"
+  echo
+  echo "Continue one: $APP resume [number]    Close one: $APP sessions kill <number>"
+}
+
+# gsh resume [number|server]: without an argument, the newest dropped session
+cmd_resume() {
+  local all line sid port target TARGET
+  [[ -t 0 && -t 1 ]] || die "resume needs a terminal."
+  all="$(list_sessions)"
+  line="$(W="${1:-}" awk -F '\t' '
+    BEGIN { w=ENVIRON["W"] }
+    (w ~ /^[0-9]+$/) ? (NR==w+0) : ($2=="dropped" && (w=="" || $5==w)) { l=$0 }
+    END { print l }' <<<"$all")"
+  [[ -n "$line" ]] || die "No such dropped session. List them: $APP sessions"
+  IFS=$'\t' read -r sid _ port _ target <<<"$line"
+  opts_for "$target"
+  if [[ "$port" != - ]]; then SSH_OPTS+=(-p "$port"); fi
+  echo "▶️  Continuing on $target ..."
+  interactive "$TARGET" "$port" "$sid"
+}
+
+# ssh_session <target> [ssh args / command...]
+SESSION_PORT="-" # explicit port of a direct login, needed to resume it
+ssh_session() {
+  local target="$1" rc=0
+  if [[ $# -eq 1 && -t 0 && -t 1 ]]; then interactive "$target" "$SESSION_PORT"; fi
+  run_ssh "$@" || rc=$?
+  # 255 is ssh's own failure; anything else is the remote command's exit code.
+  if [[ $rc -eq 255 ]] && accept_changed_key "$target"; then
+    rc=0
+    run_ssh "$@" || rc=$?
+  fi
   exit "$rc"
 }
 
@@ -450,6 +625,7 @@ connect_direct() {
   if [[ "${1:-}" == "-p" ]]; then
     valid_port "${2:-}"
     port="$2"
+    SESSION_PORT="$port"
     SSH_OPTS+=(-p "$port")
     shift 2
   fi
@@ -521,6 +697,7 @@ cmd_init() {
   BACKUP_ZIP_PASS="$(prompt_secret "Backup password (optional)" "$BACKUP_ZIP_PASS")"
   RESOLVE_HOST_BEFORE_CONNECT="$(prompt "Resolve hostname before connect? (1/0)" "$RESOLVE_HOST_BEFORE_CONNECT")"
   RESOLVE_PREFER="$(prompt "Resolve prefer (ipv4/ipv6/any)" "$RESOLVE_PREFER")"
+  KEEP_SESSIONS="$(prompt "Keep sessions alive when the connection drops? (1/0)" "$KEEP_SESSIONS")"
   save_gsh_env
   echo "✅ Saved: $GSH_ENV_FILE"
 }
@@ -892,6 +1069,186 @@ Generate: ssh-keygen -t ed25519 -f \"$id\""
   fi
 }
 
+# gsh hostname <server> [new name]   (default: the server's name in gsh)
+cmd_hostname() {
+  local TARGET new="${2:-${1:-}}" info
+  [[ -n "${1:-}" ]] || die "Usage: $APP hostname <server> [new name]"
+  valid_hostname "$new" || die "Not a valid hostname: '$new' (letters, digits, - and . only)"
+  opts_for "$1"
+  info="$(run_ssh -n "$TARGET" "sh -c 'command -v hostnamectl >/dev/null || exit 3; [ -d /usr/local/cpanel ] && echo cpanel || echo -; hostname'")" ||
+    die "Could not read the hostname of $1 (no connection, or no hostnamectl there)."
+  if [[ "${info#*$'\n'}" == "$new" ]]; then echo "✅ The hostname is already $new"; return 0; fi
+  if [[ "${info%%$'\n'*}" == cpanel ]]; then
+    echo "⚠️  This is a cPanel server. A wrong hostname can break its license and mail."
+    echo "   It must be a full name such as server.example.com that points to this server."
+  fi
+  confirm_yn "Change the hostname of $1 from '${info#*$'\n'}' to '$new'?" || die "Not changed."
+  set_hostname "$TARGET" "$new" || die "Could not change the hostname."
+  echo "✅ Hostname is now $new (open shells show it after the next login)"
+}
+
+# ---------- key rotation ----------
+# Order matters: new key onto the servers, swap the local files, prove that login
+# works, and only then remove the old key. A server that fails keeps the old key.
+
+ROT_DIR="" ROT_AGENT=""
+ROT_OLD="" ROT_NEW="" ROT_NOTE="" # "type blob" of both keys, comment of the new one
+
+# Batch ssh that reads the remote script from stdin.
+rot_ssh() { run_ssh -o BatchMode=yes -o ConnectTimeout=8 "$1" "sh -s"; }
+
+rot_add() {
+  opts_for_alias "$1"
+  # A line with options such as from="..." is copied with its options.
+  { printf 'OLD="%s"; NEW="%s"; NOTE="%s"; export OLD NEW\n' "$ROT_OLD" "$ROT_NEW" "$ROT_NOTE"; cat <<'REMOTE'
+umask 077
+f=$HOME/.ssh/authorized_keys
+mkdir -p "$HOME/.ssh" && touch "$f" || exit 1
+if grep -qF -e "$NEW" "$f"; then exit 0; fi
+line=$(awk '!d && $0 !~ /^[ \t]*#/ && (i=index($0, ENVIRON["OLD"])) {
+  print substr($0, 1, i-1) ENVIRON["NEW"] substr($0, i+length(ENVIRON["OLD"])); d=1 }' "$f")
+[ -n "$line" ] || line="$NEW $NOTE"
+if [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi
+printf '%s\n' "$line" >> "$f" || exit 1
+if command -v restorecon >/dev/null 2>&1; then restorecon -RF "$HOME/.ssh"; fi
+exit 0
+REMOTE
+  } | rot_ssh "$1" >/dev/null || { echo "❌ $1: could not add the new key"; return 1; }
+  echo "➕ $1"
+}
+
+rot_verify() {
+  opts_for_alias "$1"
+  batch_ssh "$1" "exit 0" >/dev/null 2>&1 || { echo "❌ $1: login with the new key failed"; return 1; }
+  echo "✅ $1"
+}
+
+# rot_drop <server> <key to remove> <key that must be there>
+rot_drop() {
+  opts_for_alias "$1"
+  { printf 'DROP="%s"; KEEP="%s"\n' "$2" "$3"; cat <<'REMOTE'
+umask 077
+f=$HOME/.ssh/authorized_keys
+grep -qF -e "$KEEP" "$f" || exit 1
+t=$f.gsh.$$
+cp -p "$f" "$t" || exit 1
+grep -vF -e "$DROP" "$f" > "$t"
+grep -qF -e "$KEEP" "$t" || exit 1
+if [ -L "$f" ]; then cat "$t" > "$f"; else mv "$t" "$f"; fi
+REMOTE
+  } | rot_ssh "$1" >/dev/null || { echo "❌ $1: the old key is still there"; return 1; }
+  echo "🗑  $1"
+}
+
+# Servers of the first list that are not in the second (space separated) one
+without() { local h; while IFS= read -r h; do case " $2 " in *" $h "*) ;; *) echo "$h" ;; esac; done <<<"$1"; }
+
+rot_cleanup() {
+  if [[ -n "$ROT_AGENT" ]]; then kill "$ROT_AGENT" 2>/dev/null || true; fi
+  if [[ -n "$ROT_DIR" ]]; then rm -rf "${ROT_DIR:?}"; fi
+}
+
+# Point servers back to the old key file.
+rot_keep_old() { # <space separated servers> <old key file>
+  local h work
+  [[ -n "${1// /}" ]] || return 0
+  work="$(work_copy)"
+  for h in $1; do
+    if own_block "$h"; then block_edit set "$work" "$h" IdentityFile "$(quote_path "$2")"
+    else echo "⚠️  $h: set 'IdentityFile $2' by hand in ~/.ssh/config" >&2; fi
+  done
+  commit_config "$work"
+}
+
+# gsh rotate [private key file]: replace the default key here and on every server using it
+cmd_rotate() {
+  local id src="${1:-}" hosts="" h f new old bad good failed_add type=ed25519 bits=()
+  id="$(expand_tilde "$DEFAULT_IDENTITY")"
+  [[ -f "$id" && -f "$id.pub" ]] || die "Default key not found: $id"
+  if [[ -n "$src" && ! -f "$src" ]]; then die "File not found: $src"; fi
+
+  while IFS= read -r h; do
+    [[ -n "$h" ]] || continue
+    while IFS= read -r f; do
+      f="${f%\"}"; f="${f#\"}"
+      if [[ "$(expand_tilde "$f")" == "$id" ]]; then hosts="$hosts$h"$'\n'; break; fi
+    done < <(ssh -G "$h" 2>/dev/null </dev/null | sed -n 's/^identityfile //p')
+  done <<<"$(list_hosts)"
+  hosts="${hosts%$'\n'}"
+  [[ -n "$hosts" ]] || die "No server uses $id"
+
+  echo "Key to replace: $id"
+  echo "Servers using it:"
+  sed 's/^/  /' <<<"$hosts"
+  echo "The old key stays on a server until login with the new one has worked there."
+  confirm_yn "Start?" || die "Nothing was changed."
+
+  ROT_DIR="$(mktemp -d "$SSH_DIR/.gsh-rotate.XXXXXX")"
+  trap rot_cleanup EXIT
+  new="$ROT_DIR/key"
+  if [[ -n "$src" ]]; then
+    (umask 077; cat "$src" > "$new")
+    ssh-keygen -y -f "$new" > "$new.pub" || die "$src is not a usable private key."
+  else
+    if [[ "$(cat "$id.pub")" == ssh-rsa* ]]; then type=rsa; bits=(-b 4096); fi # old servers may know only rsa
+    echo "Creating a new $type key (empty passphrase = none):"
+    ssh-keygen -q -t "$type" ${bits[@]+"${bits[@]}"} -f "$new" -C "$(whoami)@$(hostname) $(date +%Y-%m-%d)" ||
+      die "Nothing was changed."
+  fi
+  ROT_OLD="$(awk 'NR==1 {print $1 " " $2}' "$id.pub")"
+  ROT_NEW="$(awk 'NR==1 {print $1 " " $2}' "$new.pub")"
+  ROT_NOTE="$(awk 'NR==1 {$1=$2=""; print}' "$new.pub" | tr -cd 'A-Za-z0-9@._ -')"
+  [[ "$ROT_OLD" != "$ROT_NEW" ]] || die "That is already the current key."
+
+  # A private agent, so passphrases are asked once and no other key can hide a failure.
+  eval "$(ssh-agent -s)" >/dev/null
+  ROT_AGENT="$SSH_AGENT_PID"
+  ssh-add -q "$id" || die "Could not load $id. Nothing was changed."
+  ssh-add -q "$new" || die "Could not load the new key. Nothing was changed."
+
+  echo; echo "1/3 Adding the new key"
+  FAILED=""; fan_out rot_add "$hosts"
+  failed_add="$FAILED"
+  good="$(without "$hosts" "$failed_add")"
+  [[ -n "$good" ]] || die "No server could be reached. Your key was not changed."
+  if [[ -n "$failed_add" ]] && ! confirm_yn "Continue without:$failed_add ? (they keep the old key)"; then
+    fan_out rot_drop "$good" "$ROT_NEW" "$ROT_OLD" >/dev/null
+    die "Stopped. Your key was not changed."
+  fi
+
+  old="$id.old-$(date +%Y%m%d-%H%M%S)"
+  cp -p "$id" "$old"; cp -p "$id.pub" "$old.pub"
+  chmod 600 "$new"
+  mv "$new" "$id"; mv "$new.pub" "$id.pub"
+  ssh-add -q -d "$old.pub" 2>/dev/null || true
+  rot_keep_old "$failed_add" "$old"
+
+  echo; echo "2/3 Testing login with the new key"
+  FAILED=""; fan_out rot_verify "$good"
+  bad="$FAILED"
+  good="$(without "$good" "$bad")"
+  if [[ -z "$good" ]]; then
+    cp -p "$old" "$id"; cp -p "$old.pub" "$id.pub"
+    die "The new key works nowhere, so the old one was put back."
+  fi
+  rot_keep_old "$bad" "$old"
+
+  echo; echo "3/3 Removing the old key"
+  FAILED=""
+  if confirm_yn "Remove the old key from the servers where the new one works?"; then
+    fan_out rot_drop "$good" "$ROT_OLD" "$ROT_NEW"
+  else
+    echo "Kept. The old key still opens those servers."
+  fi
+
+  echo
+  echo "✅ New key is active: $id"
+  echo "   Old key saved as: $old"
+  if [[ -n "$failed_add$bad" ]]; then echo "⚠️  Still on the old key:$failed_add$bad"; fi
+  if [[ -n "$FAILED" ]]; then echo "⚠️  Old key not removed from:$FAILED"; fi
+  echo "ℹ️  GitHub and servers not listed in gsh still know only the old key. Add the new one there ($APP pub)."
+}
+
 # gsh tunnel <name|user@address> <[host:]port> [local port]
 cmd_tunnel() {
   local TARGET dest="${2:-}" port lport
@@ -1183,6 +1540,8 @@ Servers:
   gsh ls [-q] [@tag]           List details (-q: names only)
   gsh pub                      Print the default public key
   gsh key <name>               Install your public key (asks for the password once)
+  gsh rotate [key file]        Replace the default key here and on all servers using it
+  gsh hostname <server> [new]  Change the server's hostname
   gsh pull <server>            Copy the server list from another machine
   gsh sort
   gsh undo                     Revert the last config change
@@ -1192,6 +1551,11 @@ Many servers:
   gsh check [@tag|name]        Test which servers are reachable
   gsh cp [-r] <file> <name>:<path>
   gsh tunnel <name> <[host:]port> [local port]
+
+Dropped connections:
+  gsh sessions                 List kept sessions
+  gsh resume [number|name]     Continue where you were
+  gsh sessions kill <number>
 
 Saved commands:
   gsh save <name> <server|@tag> <command>
@@ -1227,6 +1591,10 @@ main() {
     cp) cmd_cp "$@" ;;
     pub) cmd_pub ;;
     key) cmd_key "$@" ;;
+    rotate) cmd_rotate "$@" ;;
+    hostname) cmd_hostname "$@" ;;
+    sessions) cmd_sessions "$@" ;;
+    resume) cmd_resume "$@" ;;
     pull) cmd_pull "$@" ;;
     tunnel) cmd_tunnel "$@" ;;
     save) cmd_save "$@" ;;
