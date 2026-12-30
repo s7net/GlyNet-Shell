@@ -289,3 +289,5 @@ Because SSH management should be:
 * Scriptable
 * Portable
 * Secure
+
+Made by [AmirHossein Soleimani (s7net)](https://s7net.ir).
